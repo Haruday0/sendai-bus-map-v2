@@ -8,41 +8,136 @@ const repoRoot = path.join(__dirname, "..");
 const inputDir = path.join(repoRoot, "gtfs_raw");
 const outputDir = path.join(repoRoot, "server", "data");
 
-async function start() {
-  if (!fs.existsSync(outputDir)) {
-    fs.mkdirSync(outputDir, { recursive: true });
+// BOM（目に見えない制御文字）があってもなくても自動で安全に読み込む処理
+function readCsv(dir, file) {
+  const filePath = path.join(dir, file);
+  if (!fs.existsSync(filePath)) return [];
+  const content = fs.readFileSync(filePath, "utf-8").replace(/^\uFEFF/, "");
+  return parse(content, {
+    columns: true,
+    skip_empty_lines: true,
+    bom: true,
+  });
+}
+
+function isValidYmd(str) {
+  return typeof str === "string" && /^\d{8}$/.test(str);
+}
+
+function addDaysYmd(ymd, days) {
+  const y = parseInt(ymd.slice(0, 4), 10);
+  const m = parseInt(ymd.slice(4, 6), 10) - 1;
+  const d = parseInt(ymd.slice(6, 8), 10);
+  const dt = new Date(Date.UTC(y, m, d));
+  dt.setUTCDate(dt.getUTCDate() + days);
+  const yy = dt.getUTCFullYear();
+  const mm = String(dt.getUTCMonth() + 1).padStart(2, "0");
+  const dd = String(dt.getUTCDate()).padStart(2, "0");
+  return `${yy}${mm}${dd}`;
+}
+
+function detectFeedDirs(rootDir) {
+  if (!fs.existsSync(rootDir)) return { mode: "none", feeds: [] };
+
+  // 直下に routes.txt があれば従来の単一フィードモード
+  if (fs.existsSync(path.join(rootDir, "routes.txt"))) {
+    return {
+      mode: "single",
+      feeds: [{ id: "default", dir: rootDir, source: path.basename(rootDir) }],
+    };
   }
-  console.log("GTFSデータの解析およびジオメトリ生成プロセスを開始します...");
 
-  // 💡 BOM（目に見えない制御文字）があってもなくても自動で安全に読み込む処理
-  const read = (file) => {
-    const filePath = path.join(inputDir, file);
-    if (!fs.existsSync(filePath)) return [];
-    const content = fs.readFileSync(filePath, "utf-8").replace(/^\uFEFF/, "");
-    return parse(content, {
-      columns: true,
-      skip_empty_lines: true,
-      bom: true,
+  // サブフォルダに routes.txt を持つディレクトリがあればマルチフィードモード
+  const entries = fs.readdirSync(rootDir, { withFileTypes: true });
+  const subFeeds = [];
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    const subDir = path.join(rootDir, entry.name);
+    if (!fs.existsSync(path.join(subDir, "routes.txt"))) continue;
+
+    const feedInfo = readCsv(subDir, "feed_info.txt")[0] || {};
+    const folderDateMatch = entry.name.match(/(?:^|[-_])(\d{8})$/);
+    const start = folderDateMatch
+      ? folderDateMatch[1]
+      : (feedInfo.feed_start_date || "").trim();
+
+    if (!isValidYmd(start)) {
+      throw new Error(
+        `フィードの開始日を判定できません: ${entry.name}（フォルダ名末尾のYYYYMMDDまたはfeed_info.txtのfeed_start_dateが必要です）`,
+      );
+    }
+
+    let explicitEnd = "";
+    const versionMatch = (feedInfo.feed_version || "")
+      .trim()
+      .match(/^(\d{8})_(\d{8})$/);
+    if (versionMatch && isValidYmd(versionMatch[2])) {
+      explicitEnd = versionMatch[2];
+    }
+
+    const id = folderDateMatch ? folderDateMatch[1] : entry.name;
+    subFeeds.push({
+      id,
+      dir: subDir,
+      source: entry.name,
+      start,
+      feedEnd: isValidYmd((feedInfo.feed_end_date || "").trim())
+        ? feedInfo.feed_end_date.trim()
+        : "",
+      explicitEnd,
     });
-  };
+  }
 
-  const calendar = read("calendar.txt");
-  const calendarDates = read("calendar_dates.txt");
-  const offices = read("office_jp.txt");
-  const patterns = read("pattern_jp.txt");
-  const routes = read("routes.txt");
-  const stopTimes = read("stop_times.txt");
-  const translations = read("translations.txt");
-  const stops = read("stops.txt");
-  const trips = read("trips.txt");
+  if (subFeeds.length === 0) {
+    return { mode: "none", feeds: [] };
+  }
+
+  // 開始日の昇順に並べる
+  subFeeds.sort((a, b) => a.start.localeCompare(b.start) || a.id.localeCompare(b.id));
+
+  // ID重複チェック
+  const seenIds = new Set();
+  for (const f of subFeeds) {
+    if (seenIds.has(f.id)) {
+      throw new Error(`フィードIDが重複しています: ${f.id} (${f.source})`);
+    }
+    seenIds.add(f.id);
+  }
+
+  // end の算出
+  for (let i = 0; i < subFeeds.length; i++) {
+    const cur = subFeeds[i];
+    const next = i + 1 < subFeeds.length ? subFeeds[i + 1] : null;
+    const prevDayOfNext = next ? addDaysYmd(next.start, -1) : "";
+
+    if (cur.explicitEnd && (!next || cur.explicitEnd < prevDayOfNext)) {
+      cur.end = cur.explicitEnd;
+    } else if (next) {
+      cur.end = prevDayOfNext;
+    } else {
+      cur.end = cur.feedEnd;
+    }
+  }
+
+  return { mode: "multi", feeds: subFeeds };
+}
+
+function parseFeedData(feedDir, shapesToGenerate, globalStopsJson) {
+  const calendar = readCsv(feedDir, "calendar.txt");
+  const calendarDates = readCsv(feedDir, "calendar_dates.txt");
+  const offices = readCsv(feedDir, "office_jp.txt");
+  const patterns = readCsv(feedDir, "pattern_jp.txt");
+  const routes = readCsv(feedDir, "routes.txt");
+  const stopTimes = readCsv(feedDir, "stop_times.txt");
+  const translations = readCsv(feedDir, "translations.txt");
+  const stops = readCsv(feedDir, "stops.txt");
+  const trips = readCsv(feedDir, "trips.txt");
 
   if (routes.length === 0) {
-    console.error("Error: gtfs_raw フォルダにデータがありません。");
-    return;
+    throw new Error(`${feedDir} に routes.txt のデータがありません。`);
   }
 
-  // 全ての Route ID を取得
-  const targetRouteIds = routes.map((r) => r.route_id);
+  const targetRouteIds = new Set(routes.map((r) => r.route_id));
 
   const stopYomiMap = {};
   translations.forEach((t) => {
@@ -51,27 +146,27 @@ async function start() {
       t.field_name === "stop_name" &&
       t.language === "ja-Hrkt"
     ) {
-      // field_value が元の名前（漢字など）、translation がひらがな
       stopYomiMap[t.field_value] = t.translation;
     }
   });
 
   const stopsJson = {};
   stops.forEach((s) => {
-    stopsJson[s.stop_id] = {
+    const stopObj = {
       name: s.stop_name,
       yomi: stopYomiMap[s.stop_name] || "",
       lat: parseFloat(s.stop_lat),
       lng: parseFloat(s.stop_lon),
       platform: s.platform_code || "",
     };
+    stopsJson[s.stop_id] = stopObj;
+    globalStopsJson[s.stop_id] = stopObj;
   });
 
   const routesJson = {};
   routes.forEach((r) => {
     const rawColor = (r.route_color || "").trim();
-    const color =
-      rawColor && rawColor !== "000000" ? rawColor : "A3D742";
+    const color = rawColor && rawColor !== "000000" ? rawColor : "A3D742";
     routesJson[r.route_id] = {
       short_name: r.route_short_name,
       color,
@@ -111,14 +206,13 @@ async function start() {
   });
 
   const timetablesJson = {};
-  const shapesToGenerate = new Map();
-  const validTrips = trips.filter((t) => targetRouteIds.includes(t.route_id));
+  const validTrips = trips.filter((t) => targetRouteIds.has(t.route_id));
 
   validTrips.forEach((trip) => {
     const routeId = trip.route_id;
     if (!timetablesJson[routeId]) timetablesJson[routeId] = {};
     const myStopTimes = (stopTimesMap.get(trip.trip_id) || []).sort(
-      (a, b) => parseInt(a.stop_sequence) - parseInt(b.stop_sequence),
+      (a, b) => parseInt(a.stop_sequence, 10) - parseInt(b.stop_sequence, 10),
     );
     if (myStopTimes.length < 2) return;
 
@@ -142,14 +236,24 @@ async function start() {
     }
   });
 
-  // 手動修正データの読み込み
+  const extraJson = { offices: officeMap, calendar_dates: calendarDates };
+
+  return {
+    stopsJson,
+    routesJson,
+    timetablesJson,
+    calendarJson,
+    extraJson,
+  };
+}
+
+async function generateShapes(shapesToGenerate, stopsLookup) {
   const manualShapesPath = path.join(__dirname, "manual_shapes.json");
   let manualShapes = {};
   if (fs.existsSync(manualShapesPath)) {
     manualShapes = JSON.parse(fs.readFileSync(manualShapesPath, "utf-8"));
   }
 
-  // 既存の shapes.json を読み込み（再利用のため）
   const existingShapesPath = path.join(outputDir, "shapes.json");
   let existingShapes = {};
   if (fs.existsSync(existingShapesPath)) {
@@ -191,7 +295,7 @@ async function start() {
       `\r   [${counter}/${shapesToGenerate.size}] [GENERATED] ${info.headsign}...      `,
     );
     const stopCoords = info.stops
-      .map((st) => stopsJson[st.stop_id])
+      .map((st) => stopsLookup[st.stop_id])
       .filter((c) => c);
 
     if (stopCoords.length < 2) {
@@ -200,7 +304,6 @@ async function start() {
     }
 
     let fullCoordinates = [];
-    let stopIndices = [];
     const chunkSize = 20;
 
     for (let i = 0; i < stopCoords.length - 1; i += chunkSize) {
@@ -222,11 +325,11 @@ async function start() {
       }
     }
 
-    stopIndices = [];
-    stopCoords.forEach((stop, idx) => {
+    const stopIndices = [];
+    stopCoords.forEach((stop) => {
       let closestDist = Infinity;
       let closestIdx = 0;
-      let searchStart =
+      const searchStart =
         stopIndices.length > 0 ? stopIndices[stopIndices.length - 1] : 0;
       for (let i = searchStart; i < fullCoordinates.length; i++) {
         const p = fullCoordinates[i];
@@ -244,7 +347,6 @@ async function start() {
       stop_indices: stopIndices,
     };
 
-    // 新規生成時のみ待機
     await new Promise((r) => setTimeout(r, 1500));
     counter++;
   }
@@ -283,23 +385,19 @@ async function start() {
     }
   });
 
-  // 全パターンの適用
   Object.keys(shapesJson).forEach((patternKey) => {
-    // 1. 完全一致の manualShapes があれば最優先
     if (manualShapes[patternKey] && !patternKey.includes("|...|")) {
       finalShapes[patternKey] = manualShapes[patternKey];
       return;
     }
 
-    // 参照を切るためにディープコピー（重要！）
-    let current = {
+    const current = {
       coordinates: [...shapesJson[patternKey].coordinates],
       stop_indices: [...shapesJson[patternKey].stop_indices],
     };
 
     const stopIds = patternKey.split("|");
 
-    // 2. 部分置換（セグメント上書き）の適用
     Object.entries(segmentOverrides).forEach(([segKey, newCoords]) => {
       const [startId, endId] = segKey.split("|");
       const startIndex = stopIds.indexOf(startId);
@@ -320,20 +418,114 @@ async function start() {
     finalShapes[patternKey] = current;
   });
 
-  const extraJson = { offices: officeMap, calendar_dates: calendarDates };
-
-  const write = (name, data) =>
-    fs.writeFileSync(path.join(outputDir, name), JSON.stringify(data));
-  write("stops.json", stopsJson);
-  write("routes.json", routesJson);
-  write("timetables.json", timetablesJson);
-  write("shapes.json", finalShapes);
-  write("calendar.json", calendarJson);
-  write("extra.json", extraJson);
-
-  console.log(
-    "\n全プロセスの実行が完了しました。最適化手法を用いてデータセットを正常に生成しました。",
-  );
+  return finalShapes;
 }
 
-start().catch(console.error);
+function writeJson(dir, name, data) {
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
+  fs.writeFileSync(path.join(dir, name), JSON.stringify(data));
+}
+
+async function start() {
+  if (!fs.existsSync(outputDir)) {
+    fs.mkdirSync(outputDir, { recursive: true });
+  }
+
+  const detected = detectFeedDirs(inputDir);
+  if (detected.mode === "none") {
+    console.error("Error: gtfs_raw フォルダに有効なGTFSデータがありません。");
+    process.exitCode = 1;
+    return;
+  }
+
+  const shapesToGenerate = new Map();
+  const globalStopsJson = {};
+
+  if (detected.mode === "single") {
+    console.log("単一フィードモードでGTFSデータの解析およびジオメトリ生成を開始します...");
+    const parsed = parseFeedData(
+      detected.feeds[0].dir,
+      shapesToGenerate,
+      globalStopsJson,
+    );
+    const finalShapes = await generateShapes(shapesToGenerate, globalStopsJson);
+
+    writeJson(outputDir, "stops.json", parsed.stopsJson);
+    writeJson(outputDir, "routes.json", parsed.routesJson);
+    writeJson(outputDir, "timetables.json", parsed.timetablesJson);
+    writeJson(outputDir, "shapes.json", finalShapes);
+    writeJson(outputDir, "calendar.json", parsed.calendarJson);
+    writeJson(outputDir, "extra.json", parsed.extraJson);
+
+    console.log("\n全プロセスの実行が完了しました。");
+    return;
+  }
+
+  console.log(
+    `マルチフィードモードで ${detected.feeds.length} 件のGTFSデータを変換します...`,
+  );
+
+  const indexEntries = [];
+  const parsedByFeed = [];
+
+  for (const feed of detected.feeds) {
+    console.log(
+      `  - 解析中: ${feed.source} (id=${feed.id}, start=${feed.start}, end=${feed.end || "指定なし"})`,
+    );
+    const parsed = parseFeedData(feed.dir, shapesToGenerate, globalStopsJson);
+    parsedByFeed.push({ feed, parsed });
+    indexEntries.push({
+      id: feed.id,
+      dir: `feeds/${feed.id}`,
+      start: feed.start,
+      end: feed.end || "",
+      source: feed.source,
+    });
+  }
+
+  const finalShapes = await generateShapes(shapesToGenerate, globalStopsJson);
+
+  // 共有 shapes.json を出力
+  writeJson(outputDir, "shapes.json", finalShapes);
+
+  // 各フィードの JSON を server/data/feeds/<id>/ に出力
+  for (const { feed, parsed } of parsedByFeed) {
+    const feedOutDir = path.join(outputDir, "feeds", feed.id);
+    writeJson(feedOutDir, "stops.json", parsed.stopsJson);
+    writeJson(feedOutDir, "routes.json", parsed.routesJson);
+    writeJson(feedOutDir, "timetables.json", parsed.timetablesJson);
+    writeJson(feedOutDir, "calendar.json", parsed.calendarJson);
+    writeJson(feedOutDir, "extra.json", parsed.extraJson);
+  }
+
+  // 既存 feeds_index.json に fallback があれば維持
+  const indexPath = path.join(outputDir, "feeds_index.json");
+  let existingFallback = "";
+  if (fs.existsSync(indexPath)) {
+    try {
+      const existing = JSON.parse(fs.readFileSync(indexPath, "utf-8"));
+      if (typeof existing.fallback === "string") {
+        existingFallback = existing.fallback;
+      }
+    } catch {
+      // 無視して再生成
+    }
+  }
+
+  const indexJson = {
+    feeds: indexEntries,
+    fallback: existingFallback,
+  };
+  fs.writeFileSync(indexPath, JSON.stringify(indexJson, null, 2));
+
+  console.log("\nマルチフィードの変換が完了しました。");
+  console.log(`  インデックス: ${indexPath}`);
+  console.log(`  共有シェイプ: ${path.join(outputDir, "shapes.json")}`);
+}
+
+start().catch((err) => {
+  console.error(err);
+  process.exitCode = 1;
+});

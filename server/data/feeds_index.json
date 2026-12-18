@@ -1,0 +1,47 @@
+{
+  "feeds": [
+    {
+      "id": "20261201",
+      "dir": "feeds/20261201",
+      "start": "20261201",
+      "end": "20261218",
+      "source": "bus_realtime_information-20261201"
+    },
+    {
+      "id": "20261219",
+      "dir": "feeds/20261219",
+      "start": "20261219",
+      "end": "20261223",
+      "source": "bus_realtime_information-20261219"
+    },
+    {
+      "id": "20261224",
+      "dir": "feeds/20261224",
+      "start": "20261224",
+      "end": "20261230",
+      "source": "bus_realtime_information-20261224"
+    },
+    {
+      "id": "20261231",
+      "dir": "feeds/20261231",
+      "start": "20261231",
+      "end": "20261231",
+      "source": "bus_realtime_information-20261231"
+    },
+    {
+      "id": "20270104",
+      "dir": "feeds/20270104",
+      "start": "20270104",
+      "end": "20270107",
+      "source": "bus_realtime_information-20270104"
+    },
+    {
+      "id": "20270108",
+      "dir": "feeds/20270108",
+      "start": "20270108",
+      "end": "20270228",
+      "source": "bus_realtime_information-20270108"
+    }
+  ],
+  "fallback": "20261224"
+}

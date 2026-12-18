@@ -257,6 +257,11 @@ var (
 	routesCache     RoutesData
 	jstLocation     = loadJSTLocation()
 
+	dataMu        sync.RWMutex
+	feedsIndex    *FeedsIndex
+	activeFeedID  string
+	activeFeedYMD string
+
 	staticRouteUniqueHeadsign = make(map[string]string)
 	staticRouteStopHeadsign   = make(map[string]map[string]string)
 	staticRoutePatterns       = make(map[string][]routePatternInfo)
@@ -662,60 +667,201 @@ func nowInJST() time.Time {
 	return time.Now().In(jstLocation)
 }
 
-func loadStopsData() error {
-	file, err := os.ReadFile("./data/stops.json")
+type FeedIndexEntry struct {
+	ID     string `json:"id"`
+	Dir    string `json:"dir"`
+	Start  string `json:"start"`
+	End    string `json:"end"`
+	Source string `json:"source"`
+}
+
+type FeedsIndex struct {
+	Feeds    []FeedIndexEntry `json:"feeds"`
+	Fallback string           `json:"fallback"`
+}
+
+func selectFeedForDate(idx *FeedsIndex, ymd string) *FeedIndexEntry {
+	if idx == nil || len(idx.Feeds) == 0 {
+		return nil
+	}
+
+	var matched *FeedIndexEntry
+	for i := range idx.Feeds {
+		f := &idx.Feeds[i]
+		if f.Start != "" && ymd < f.Start {
+			continue
+		}
+		if f.End != "" && ymd > f.End {
+			continue
+		}
+		if matched == nil || f.Start > matched.Start {
+			matched = f
+		}
+	}
+	if matched != nil {
+		return matched
+	}
+
+	// 最終フィードの終了日より後は最新フィードを継続する（古いfallbackに巻き戻らないようにする）
+	var latest *FeedIndexEntry
+	for i := range idx.Feeds {
+		f := &idx.Feeds[i]
+		if latest == nil || f.Start > latest.Start {
+			latest = f
+		}
+	}
+	if latest != nil && latest.End != "" && ymd > latest.End {
+		return latest
+	}
+
+	// 該当期間がない隙間日（例：三が日）は fallback 指定があれば優先
+	if idx.Fallback != "" {
+		for i := range idx.Feeds {
+			if idx.Feeds[i].ID == idx.Fallback {
+				return &idx.Feeds[i]
+			}
+		}
+	}
+
+	// それでも無ければ start <= ymd のうち最新のもの、無ければ先頭
+	var latestPast *FeedIndexEntry
+	for i := range idx.Feeds {
+		f := &idx.Feeds[i]
+		if f.Start <= ymd && (latestPast == nil || f.Start > latestPast.Start) {
+			latestPast = f
+		}
+	}
+	if latestPast != nil {
+		return latestPast
+	}
+	return &idx.Feeds[0]
+}
+
+func loadFeedFiles(feedDir string) error {
+	stopsFile, err := os.ReadFile(feedDir + "/stops.json")
 	if err != nil {
 		return err
 	}
-	return json.Unmarshal(file, &stopsCache)
+	var newStops StopsData
+	if err := json.Unmarshal(stopsFile, &newStops); err != nil {
+		return err
+	}
+
+	ttFile, err := os.ReadFile(feedDir + "/timetables.json")
+	if err != nil {
+		return err
+	}
+	var newTimetables TimetablesData
+	if err := json.Unmarshal(ttFile, &newTimetables); err != nil {
+		return err
+	}
+
+	calFile, err := os.ReadFile(feedDir + "/calendar.json")
+	if err != nil {
+		return err
+	}
+	var newCalendar CalendarData
+	if err := json.Unmarshal(calFile, &newCalendar); err != nil {
+		return err
+	}
+
+	extraFile, err := os.ReadFile(feedDir + "/extra.json")
+	if err != nil {
+		return err
+	}
+	var newExtra ExtraData
+	if err := json.Unmarshal(extraFile, &newExtra); err != nil {
+		return err
+	}
+
+	routesFile, err := os.ReadFile(feedDir + "/routes.json")
+	if err != nil {
+		return err
+	}
+	var newRoutes RoutesData
+	if err := json.Unmarshal(routesFile, &newRoutes); err != nil {
+		return err
+	}
+
+	dataMu.Lock()
+	stopsCache = newStops
+	timetablesCache = newTimetables
+	calendarCache = newCalendar
+	extraCache = newExtra
+	routesCache = newRoutes
+	buildRouteHeadsignIndexes()
+	dataMu.Unlock()
+	return nil
+}
+
+func ensureFeedForDate(ymd string) error {
+	dataMu.RLock()
+	idx := feedsIndex
+	curYMD := activeFeedYMD
+	curID := activeFeedID
+	dataMu.RUnlock()
+
+	if idx == nil || curYMD == ymd {
+		return nil
+	}
+
+	selected := selectFeedForDate(idx, ymd)
+	if selected == nil {
+		return nil
+	}
+
+	if selected.ID == curID {
+		dataMu.Lock()
+		activeFeedYMD = ymd
+		dataMu.Unlock()
+		return nil
+	}
+
+	feedDir := "./data/" + selected.Dir
+	if err := loadFeedFiles(feedDir); err != nil {
+		return err
+	}
+
+	dataMu.Lock()
+	activeFeedID = selected.ID
+	activeFeedYMD = ymd
+	dataMu.Unlock()
+
+	log.Printf("GTFSフィードを切り替えました: id=%s (date=%s, start=%s, end=%s)", selected.ID, ymd, selected.Start, selected.End)
+	return nil
+}
+
+func ensureFeedForToday() error {
+	return ensureFeedForDate(nowInJST().Format("20060102"))
 }
 
 func loadAllData() error {
-	if err := loadStopsData(); err != nil {
-		return err
-	}
-
-	file, err := os.ReadFile("./data/timetables.json")
+	shapesFile, err := os.ReadFile("./data/shapes.json")
 	if err != nil {
 		return err
 	}
-	if err := json.Unmarshal(file, &timetablesCache); err != nil {
+	if err := json.Unmarshal(shapesFile, &shapesCache); err != nil {
 		return err
 	}
 
-	file, err = os.ReadFile("./data/shapes.json")
-	if err != nil {
-		return err
-	}
-	if err := json.Unmarshal(file, &shapesCache); err != nil {
-		return err
-	}
-
-	file, err = os.ReadFile("./data/calendar.json")
-	if err != nil {
-		return err
-	}
-	if err := json.Unmarshal(file, &calendarCache); err != nil {
-		return err
-	}
-
-	file, err = os.ReadFile("./data/extra.json")
-	if err != nil {
-		return err
-	}
-	if err := json.Unmarshal(file, &extraCache); err != nil {
-		return err
+	indexFile, err := os.ReadFile("./data/feeds_index.json")
+	if err == nil {
+		var idx FeedsIndex
+		if err := json.Unmarshal(indexFile, &idx); err != nil {
+			return err
+		}
+		if len(idx.Feeds) > 0 {
+			dataMu.Lock()
+			feedsIndex = &idx
+			activeFeedID = ""
+			activeFeedYMD = ""
+			dataMu.Unlock()
+			return ensureFeedForToday()
+		}
 	}
 
-	file, err = os.ReadFile("./data/routes.json")
-	if err != nil {
-		return err
-	}
-	if err := json.Unmarshal(file, &routesCache); err != nil {
-		return err
-	}
-	buildRouteHeadsignIndexes()
-	return nil
+	// 後方互換: feeds_index.json が無い場合は従来の ./data 直下を読む
+	return loadFeedFiles("./data")
 }
 
 func buildRouteHeadsignIndexes() {
@@ -1669,6 +1815,12 @@ func main() {
 	r := gin.Default()
 	r.Use(gzip.Gzip(gzip.DefaultCompression))
 	r.Use(cors.Default())
+	r.Use(func(c *gin.Context) {
+		if err := ensureFeedForToday(); err != nil {
+			log.Printf("フィードの日付切り替えに失敗しました: %v", err)
+		}
+		c.Next()
+	})
 
 	r.GET("/api/stops", func(c *gin.Context) {
 		c.JSON(http.StatusOK, stopsCache)
@@ -2093,6 +2245,15 @@ func main() {
 	r.GET("/api/calendar", func(c *gin.Context) { c.JSON(http.StatusOK, calendarCache) })
 	r.GET("/api/routes", func(c *gin.Context) { c.JSON(http.StatusOK, routesCache) })
 	r.GET("/api/extra", func(c *gin.Context) { c.JSON(http.StatusOK, extraCache) })
+	r.GET("/api/feed", func(c *gin.Context) {
+		dataMu.RLock()
+		defer dataMu.RUnlock()
+		c.JSON(http.StatusOK, gin.H{
+			"active_feed_id": activeFeedID,
+			"date":           activeFeedYMD,
+			"index":          feedsIndex,
+		})
+	})
 
 	port := os.Getenv("PORT")
 	if port == "" {

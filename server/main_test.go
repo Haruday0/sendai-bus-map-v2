@@ -225,3 +225,43 @@ func TestBuildDisruptedTripNotices(t *testing.T) {
 		t.Fatalf("unexpected second notice: %+v", notices[1])
 	}
 }
+
+func TestSelectFeedForDate(t *testing.T) {
+	idx := &FeedsIndex{
+		Feeds: []FeedIndexEntry{
+			{ID: "20261201", Start: "20261201", End: "20261218"},
+			{ID: "20261219", Start: "20261219", End: "20261223"},
+			{ID: "20261224", Start: "20261224", End: "20261230"},
+			{ID: "20261231", Start: "20261231", End: "20261231"},
+			{ID: "20270104", Start: "20270104", End: "20270107"},
+			{ID: "20270108", Start: "20270108", End: "20270228"},
+		},
+		Fallback: "20261224",
+	}
+
+	cases := []struct {
+		date string
+		want string
+	}{
+		{"20261201", "20261201"},
+		{"20261218", "20261201"},
+		{"20261219", "20261219"},
+		{"20261224", "20261224"},
+		{"20261230", "20261224"},
+		{"20261231", "20261231"},
+		{"20270101", "20261224"}, // 三が日（隙間日）は fallback
+		{"20270102", "20261224"},
+		{"20270103", "20261224"},
+		{"20270104", "20270104"},
+		{"20270108", "20270108"},
+		{"20270228", "20270108"},
+		{"20270301", "20270108"}, // 最終フィードより後は最新フィードを継続
+	}
+
+	for _, tc := range cases {
+		got := selectFeedForDate(idx, tc.date)
+		if got == nil || got.ID != tc.want {
+			t.Errorf("selectFeedForDate(%q) = %+v, want %q", tc.date, got, tc.want)
+		}
+	}
+}

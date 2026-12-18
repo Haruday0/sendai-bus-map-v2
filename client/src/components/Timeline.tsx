@@ -70,14 +70,14 @@ export const TimelineItem: React.FC<TimelineItemProps> = ({
 
   // 通過(SKIPPED)・運休・通過済み・未通過でノードの丸印を出し分ける
   const nodeDot = isCanceled ? (
-    <span className="relative z-10 size-2.5 rounded-full border-2 border-danger/60 bg-surface" />
+    <span className="relative z-10 size-2.5 rounded-full border-2 border-danger/60 bg-white" />
   ) : isSkipped ? (
-    <span className="relative z-10 size-2.5 rounded-full border-2 border-dashed border-warning bg-surface" />
+    <span className="relative z-10 size-2.5 rounded-full border-2 border-dashed border-warning bg-white" />
   ) : isPast ? (
-    <span className="relative z-10 size-2.5 rounded-full border-2 border-muted/60 bg-surface" />
+    <span className="relative z-10 size-2.5 rounded-full border-2 border-muted/60 bg-white" />
   ) : (
     <span
-      className="relative z-10 size-2.5 rounded-full border-2 bg-surface"
+      className="relative z-10 size-2.5 rounded-full border-2 bg-white"
       style={{ borderColor: "var(--timeline-color, var(--accent))" }}
     />
   );
