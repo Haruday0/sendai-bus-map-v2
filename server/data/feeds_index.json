@@ -29,6 +29,13 @@
       "source": "bus_realtime_information-20261231"
     },
     {
+      "id": "20270101",
+      "dir": "feeds/20270101",
+      "start": "20270101",
+      "end": "20270103",
+      "source": "bus_realtime_information-20270101"
+    },
+    {
       "id": "20270104",
       "dir": "feeds/20270104",
       "start": "20270104",
